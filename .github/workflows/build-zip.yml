@@ -77,17 +77,44 @@ jobs:
       - name: Сборка
         working-directory: ${{ steps.unpack.outputs.dir }}
         run: |
-          set -o pipefail
           XP=$(find . -maxdepth 1 -name '*.xcodeproj' | head -n 1)
           if [ -z "$XP" ]; then
             echo "error: .xcodeproj не найден"
             exit 1
           fi
-          SCHEME=$(xcodebuild -list -json -project "$XP" | python3 -c "import json,sys; print(json.load(sys.stdin)['project']['schemes'][0])")
+          SCHEME=$(xcodebuild -list -json -project "$XP" | python3 -c "import json,sys; print(sorted(json.load(sys.stdin)['project']['schemes'], key=len)[0])")
           echo "Схема: $SCHEME"
-          xcodebuild -project "$XP" -scheme "$SCHEME" -configuration Release \
-            -destination "generic/platform=${{ steps.unpack.outputs.platform }}" \
-            -derivedDataPath build CODE_SIGNING_ALLOWED=NO clean build
+
+          build() {
+            xcodebuild -project "$XP" -scheme "$SCHEME" -configuration Release \
+              -destination "generic/platform=${{ steps.unpack.outputs.platform }}" \
+              -derivedDataPath build CODE_SIGNING_ALLOWED=NO "$@" clean build 2>&1 | tee build.log
+            return ${PIPESTATUS[0]}
+          }
+
+          set +e
+          build
+          STATUS=$?
+          set -e
+
+          # Частая проблема проектов Xcode 16: Info.plist лежит внутри папки исходников
+          # и копируется как ресурс. Выносим его за пределы папки и собираем ещё раз.
+          if [ "$STATUS" -ne 0 ] && grep -q "Build input file cannot be found" build.log && grep -q "Info.plist" build.log; then
+            echo "Повторная сборка: Info.plist выносится из папки исходников"
+            PLIST_REL=$(xcodebuild -project "$XP" -scheme "$SCHEME" -configuration Release -showBuildSettings 2>/dev/null | awk -F' = ' '/^ *INFOPLIST_FILE = /{print $2; exit}')
+            if [ -n "$PLIST_REL" ] && [ -f "$PLIST_REL" ]; then
+              mkdir -p _plist
+              cp "$PLIST_REL" _plist/Info.plist
+              rm "$PLIST_REL"
+              set +e
+              build INFOPLIST_FILE="$PWD/_plist/Info.plist"
+              STATUS=$?
+              set -e
+            else
+              echo "error: не удалось найти файл Info.plist из настроек проекта"
+            fi
+          fi
+          exit $STATUS
 
       - name: Упаковка IPA
         id: package
